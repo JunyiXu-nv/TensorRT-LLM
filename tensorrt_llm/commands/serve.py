@@ -784,7 +784,7 @@ def _build_proto_engine_facade_from_endpoint(endpoint_spec: str, model: str,
 
     from tensorrt_llm.engine_client import ProtoEngineFacade, ZmqEngineTransport
     from tensorrt_llm.engine_client.postprocessor_hook import \
-        resolve_post_processor_hook
+        load_post_processor_hook
     from tensorrt_llm.tokenizer import load_hf_tokenizer
 
     if os.path.isfile(endpoint_spec):
@@ -807,7 +807,7 @@ def _build_proto_engine_facade_from_endpoint(endpoint_spec: str, model: str,
         trust_remote_code=bool(llm_args.get("trust_remote_code", False)),
     )
     raw_hook = llm_args.get("post_processor_hook", None)
-    resolved_hook = resolve_post_processor_hook(raw_hook) if raw_hook else None
+    resolved_hook = load_post_processor_hook(raw_hook) if raw_hook else None
     num_pp = int(llm_args.get("num_postprocess_workers", 0))
     args_ns = SimpleNamespace(
         model=model,

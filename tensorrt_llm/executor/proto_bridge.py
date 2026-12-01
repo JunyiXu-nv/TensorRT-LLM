@@ -639,15 +639,16 @@ class Rank0ProtoBridge:
         }
 
     def write_info_file(self, path: str) -> None:
-        """Atomically write endpoint discovery info with owner-only 0600 permissions."""
+        """Atomically write endpoint discovery info with exclusive 0600 permissions."""
         self._info_file_path = path
-        tmp_path = f"{path}.{os.getpid()}.tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        tmp_path = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         fd = os.open(tmp_path, flags, 0o600)
         try:
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(self.endpoint_spec(), fh)
-            os.chmod(tmp_path, 0o600)
+            self._info_file_ino = os.stat(tmp_path).st_ino
             os.replace(tmp_path, path)
         except Exception:
             try:
@@ -720,7 +721,9 @@ class Rank0ProtoBridge:
             self._thread.join(timeout=5.0)
         if self._info_file_path:
             try:
-                os.unlink(self._info_file_path)
+                expected_ino = getattr(self, "_info_file_ino", None)
+                if expected_ino is None or os.stat(self._info_file_path).st_ino == expected_ino:
+                    os.unlink(self._info_file_path)
             except OSError:
                 pass
             self._info_file_path = None
@@ -868,7 +871,14 @@ class Rank0ProtoBridge:
                     int(msg.cancel_batch.consumed_frame_seq),
                 )
             if msg.cancel_batch.all:
-                self._retire_identity_requests(identity)
+                # Abort in-flight requests without dropping ownership so terminal CANCELLED rows still deliver.
+                for iid, (owner, req_sid, _, _) in list(self._active_reqs.items()):
+                    if (
+                        owner == identity
+                        and req_sid == sid
+                        and hasattr(self._worker, "abort_request")
+                    ):
+                        self._worker.abort_request(iid)
             else:
                 for item in msg.cancel_batch.cancels:
                     internal_id = self._handle_to_internal.get((identity, sid, int(item.handle)))

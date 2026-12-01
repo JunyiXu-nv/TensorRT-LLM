@@ -250,7 +250,8 @@ class FrontendPostprocPool:
                 verdict.force_done = True
 
         if hook is not None:
-            # Ensure hooks inspecting result._done see the accurate final flag for this step.
+            # Ensure hooks inspecting result._done see the accurate final flag for this step,
+            # while restoring prev_done on exception so stream.fail() always wakes waiters.
             prev_done = getattr(stream, "_done", False)
             if is_request_done or verdict.force_done:
                 stream._done = True
@@ -260,6 +261,11 @@ class FrontendPostprocPool:
             stream._default_abort_reason = common_pb2.CANCEL_REASON_POSTPROC_TERMINATE
             try:
                 apply_post_processor_hook(hook, stream, streaming=stream._streaming)
+                # Keep _raw_text synced with hook-filtered text so suppressed chunks never resurface.
+                out._raw_text = out.text
+            except Exception:
+                stream._done = prev_done
+                raise
             finally:
                 stream._default_abort_reason = prev_reason
                 if not getattr(stream, "_aborted", False) and not (

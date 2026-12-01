@@ -651,8 +651,9 @@ def worker_main(
             worker.block_subordinates()
 
             if is_leader:
-                from .proto_bridge import Rank0ProtoBridge, is_proto_zmq_enabled
-                if is_proto_zmq_enabled():
+                if (os.getenv("TRTLLM_ENGINE_PROTOCOL",
+                              "").strip().lower() == "v1_zmq"):
+                    from .proto_bridge import Rank0ProtoBridge
                     proto_bridge = Rank0ProtoBridge(worker)
                     proto_bridge.start()
                     info_file = os.getenv("TRTLLM_PROTO_BRIDGE_INFO_FILE")

@@ -150,7 +150,12 @@ class ProtoStreamStep:
     completion_tokens_count: int
     finished: bool
     error: Optional[str] = None
+    candidate_metrics: dict[str, Any] = field(default_factory=dict)
     _abort_fn: Optional[Callable[[Optional[int]], None]] = None
+
+    @property
+    def _done(self) -> bool:
+        return self.finished
 
     def abort(self, reason: Optional[int] = None) -> None:
         if self._abort_fn is not None:
@@ -196,6 +201,7 @@ class ProtoGenerationStream:
         self.context_logits: Any = None
         self.encoder_output: Any = None
         self.metrics_dict: dict[str, Any] = {}
+        self.candidate_metrics: dict[str, Any] = {}
         self.cached_tokens: int = 0
         self.prompt_tokens_count: int = len(prompt_token_ids)
         self.completion_tokens_count: int = 0
@@ -281,9 +287,11 @@ class ProtoGenerationStream:
         if self._done:
             return
         out = self._ensure_seq(row.seq)
-        out._last_token_ids_len = len(out.token_ids)
-        out._last_logprobs_len = len(out.logprobs)
-        out._last_text_len = len(out.text)
+        # Advance diff cursors for all sibling sequences so unchanged choices emit empty diffs.
+        for sibling in self.outputs:
+            sibling._last_token_ids_len = len(sibling.token_ids)
+            sibling._last_logprobs_len = len(sibling.logprobs)
+            sibling._last_text_len = len(sibling.text)
 
         if row.replace_from != NO_REPLACE_SENTINEL:
             out.token_ids = out.token_ids[: row.replace_from] + list(row.tokens)
@@ -348,9 +356,11 @@ class ProtoGenerationStream:
         if self._done:
             return
         out = self._ensure_seq(row.seq)
-        out._last_token_ids_len = len(out.token_ids)
-        out._last_logprobs_len = len(out.logprobs)
-        out._last_text_len = len(out.text)
+        # Advance diff cursors for all sibling sequences so unchanged choices emit empty diffs.
+        for sibling in self.outputs:
+            sibling._last_token_ids_len = len(sibling.token_ids)
+            sibling._last_logprobs_len = len(sibling.logprobs)
+            sibling._last_text_len = len(sibling.text)
 
         if row.replace_from != NO_REPLACE_SENTINEL:
             out.token_ids = out.token_ids[: row.replace_from] + list(row.tokens)
@@ -461,7 +471,14 @@ class ProtoGenerationStream:
             handoff = disagg_pb2.KvHandoff()
             if signed.handoff_bytes:
                 handoff.ParseFromString(signed.handoff_bytes)
-            dp = DisaggregatedParams(
+            signed_b64 = base64.b64encode(signed.SerializeToString()).decode("ascii")
+
+            class _SignedDisaggregatedParams(DisaggregatedParams):
+                def __init__(self, *a: Any, signed_handoff_b64: str, **kw: Any) -> None:
+                    super().__init__(*a, **kw)
+                    self.signed_handoff_b64 = signed_handoff_b64
+
+            dp = _SignedDisaggregatedParams(
                 request_type="context_only",
                 first_gen_tokens=list(handoff.first_gen_tokens) or None,
                 ctx_request_id=handoff.ctx_engine_request_id or None,
@@ -470,8 +487,9 @@ class ProtoGenerationStream:
                 disagg_request_id=handoff.disagg_request_id or None,
                 ctx_dp_rank=handoff.ctx_dp_rank if handoff.HasField("ctx_dp_rank") else None,
                 ctx_info_endpoint=handoff.ctx_endpoint or None,
+                signed_handoff_b64=signed_b64,
             )
-            out.signed_handoff_b64 = base64.b64encode(signed.SerializeToString()).decode("ascii")
+            out.signed_handoff_b64 = signed_b64
             out.disaggregated_params = dp
         if extra.HasField("final_info"):
             fi = extra.final_info
