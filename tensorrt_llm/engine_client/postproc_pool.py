@@ -1,16 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Frontend-owned post-processing pool: incremental detok, stop truncation, hooks, and metrics.
-
-Replaces rank-0 ``PostprocWorker`` spawning on the ``trtllm.serve_engine.v1`` Proto path so
-the engine stays token-only and never needs a tokenizer or text-processing worker pool.
-"""
+"""Frontend-owned post-processing pool: incremental detok, prefix-safe stops, hooks, and metrics."""
 
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 from google.protobuf.json_format import MessageToDict
 
@@ -39,6 +36,29 @@ def _iter_text_stop_strings(sampling_params: Any) -> list[str]:
     return [s for s in stop if isinstance(s, str) and s]
 
 
+def _longest_stop_prefix_hold(text: str, stop_strings: list[str]) -> int:
+    """Return length of the longest trailing suffix of ``text`` that is a proper prefix of any stop string."""
+    max_hold = 0
+    for stop in stop_strings:
+        limit = min(len(text), len(stop) - 1)
+        for k in range(limit, max_hold, -1):
+            if text.endswith(stop[:k]):
+                max_hold = k
+                break
+    return max_hold
+
+
+def _find_earliest_stop(text: str, stop_strings: list[str]) -> tuple[int, Optional[str]]:
+    best_pos = -1
+    best_stop: Optional[str] = None
+    for stop_str in stop_strings:
+        pos = text.find(stop_str)
+        if pos != -1 and (best_pos == -1 or pos < best_pos):
+            best_pos = pos
+            best_stop = stop_str
+    return best_pos, best_stop
+
+
 def _apply_detok_and_stop(
     out: Any,
     *,
@@ -49,9 +69,9 @@ def _apply_detok_and_stop(
     stop_index: int,
     has_hook: bool,
 ) -> tuple[bool, bool]:
-    """Run detokenization and stop-string truncation on one sequence output.
+    """Run detokenization and prefix-safe stop-string truncation on one sequence output.
 
-    Returns ``(matched_text_stop, already_finished)``.
+    Returns ``(matched_text_stop, seq_finished)``.
     """
     detok = (
         bool(getattr(sampling_params, "detokenize", True)) if sampling_params is not None else True
@@ -74,6 +94,7 @@ def _apply_detok_and_stop(
         if sampling_params is not None
         else False
     )
+    prev_raw = getattr(out, "_raw_text", out.text)
     trimmed = len(out.token_ids) < out._last_token_ids_len
     use_inc = (
         streaming and not use_beam and not trimmed and hasattr(tokenizer, "decode_incrementally")
@@ -84,9 +105,9 @@ def _apply_detok_and_stop(
             if sampling_params is not None
             else 1
         )
-        out.text, out._incremental_states = tokenizer.decode_incrementally(
+        raw_text, out._incremental_states = tokenizer.decode_incrementally(
             out.token_ids_diff,
-            prev_text=out.text,
+            prev_text=prev_raw,
             states=out._incremental_states,
             flush=is_final,
             stream_interval=interval,
@@ -94,15 +115,15 @@ def _apply_detok_and_stop(
             spaces_between_special_tokens=spaces_between,
         )
     else:
-        out.text = tokenizer.decode(
+        raw_text = tokenizer.decode(
             out.token_ids,
             skip_special_tokens=skip_special,
             spaces_between_special_tokens=spaces_between,
         )
         if trimmed:
             out._incremental_states = None
-            out._last_token_ids_len = len(out.token_ids)
 
+    out._raw_text = raw_text
     stop_strings = _iter_text_stop_strings(sampling_params)
     include_stop = (
         bool(getattr(sampling_params, "include_stop_str_in_output", False))
@@ -110,24 +131,32 @@ def _apply_detok_and_stop(
         else False
     )
 
-    # Engine-reported token-level stop_index maps directly to stop_strings[stop_index] when present.
+    # Engine-reported token-level stop_index maps directly to stop_strings[stop_index].
     if stop_index >= 0 and stop_index < len(stop_strings):
         stop_str = stop_strings[stop_index]
-        pos = out.text.find(stop_str)
+        pos = raw_text.find(stop_str)
         if pos != -1:
-            out.text = out.text[: pos + (len(stop_str) if include_stop else 0)]
+            out.text = raw_text[: pos + (len(stop_str) if include_stop else 0)]
+        else:
+            out.text = raw_text
         out.finish_reason = "stop"
         out.stop_reason = stop_str
         return False, True
 
-    # Text-level stop-string match: truncate and signal explicit engine cancellation (fixes H1).
-    for stop_str in stop_strings:
-        pos = out.text.find(stop_str)
-        if pos != -1:
-            out.text = out.text[: pos + (len(stop_str) if include_stop else 0)]
-            out.finish_reason = "stop"
-            out.stop_reason = stop_str
-            return True, True
+    # Earliest text-level stop match across all configured stop strings.
+    best_pos, best_stop = _find_earliest_stop(raw_text, stop_strings)
+    if best_stop is not None:
+        out.text = raw_text[: best_pos + (len(best_stop) if include_stop else 0)]
+        out.finish_reason = "stop"
+        out.stop_reason = best_stop
+        return True, True
+
+    # Hold back any trailing partial stop-string prefix while streaming so SSE never leaks it.
+    if streaming and not is_final and stop_strings:
+        hold = _longest_stop_prefix_hold(raw_text, stop_strings)
+        out.text = raw_text[:-hold] if hold else raw_text
+    else:
+        out.text = raw_text
 
     return False, is_final
 
@@ -180,12 +209,7 @@ def select_best_of_outputs(outputs: list[Any], sampling_params: Any) -> list[Any
 
 
 class FrontendPostprocPool:
-    """Handle-sharded frontend post-processing executor (detok, stop, hooks, metrics).
-
-    With ``num_workers=0``, runs inline synchronously on the caller's thread. With
-    ``num_workers > 0``, dispatches to dedicated single-thread shard executors keyed by
-    ``handle % num_workers`` so chunks for the same request always execute strictly in order.
-    """
+    """Handle-sharded frontend post-processing executor (detok, prefix-safe stops, hooks, metrics)."""
 
     def __init__(self, *, num_workers: int = 0) -> None:
         self._num_workers = max(0, int(num_workers))
@@ -198,52 +222,113 @@ class FrontendPostprocPool:
     def num_workers(self) -> int:
         return self._num_workers
 
+    def _run_step(
+        self,
+        stream: Any,
+        out: Any,
+        *,
+        is_final: bool,
+        is_request_done: bool,
+        stop_index: int,
+    ) -> PostprocStepVerdict:
+        hook = getattr(stream, "_post_processor_hook", None)
+        matched_text_stop, _ = _apply_detok_and_stop(
+            out,
+            tokenizer=stream._tokenizer,
+            sampling_params=stream.sampling_params,
+            streaming=stream._streaming,
+            is_final=is_final,
+            stop_index=stop_index,
+            has_hook=hook is not None,
+        )
+        verdict = PostprocStepVerdict()
+        if matched_text_stop and not is_final:
+            all_seqs_finished = all(o.finish_reason is not None for o in stream.outputs)
+            if all_seqs_finished:
+                verdict.should_cancel = True
+                verdict.cancel_reason = common_pb2.CANCEL_REASON_STOP_STRING
+                verdict.force_done = True
+
+        if hook is not None:
+            # Ensure hooks inspecting result._done see the accurate final flag for this step.
+            prev_done = getattr(stream, "_done", False)
+            if is_request_done or verdict.force_done:
+                stream._done = True
+            prev_reason = getattr(
+                stream, "_default_abort_reason", common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+            )
+            stream._default_abort_reason = common_pb2.CANCEL_REASON_POSTPROC_TERMINATE
+            try:
+                apply_post_processor_hook(hook, stream, streaming=stream._streaming)
+            finally:
+                stream._default_abort_reason = prev_reason
+                if not getattr(stream, "_aborted", False) and not (
+                    is_request_done or verdict.force_done
+                ):
+                    stream._done = prev_done
+            if getattr(stream, "_aborted", False) or (
+                getattr(stream, "_done", False) and not is_request_done
+            ):
+                verdict.should_cancel = True
+                verdict.cancel_reason = common_pb2.CANCEL_REASON_POSTPROC_TERMINATE
+                verdict.force_done = True
+        return verdict
+
     def process_sequence(
         self,
         stream: Any,
         out: Any,
         *,
         is_final: bool,
+        is_request_done: bool = False,
         stop_index: int = -1,
     ) -> PostprocStepVerdict:
-        def _run() -> PostprocStepVerdict:
-            hook = getattr(stream, "_post_processor_hook", None)
-            matched_text_stop, _ = _apply_detok_and_stop(
-                out,
-                tokenizer=stream._tokenizer,
-                sampling_params=stream.sampling_params,
-                streaming=stream._streaming,
-                is_final=is_final,
-                stop_index=stop_index,
-                has_hook=hook is not None,
-            )
-            verdict = PostprocStepVerdict()
-            if matched_text_stop and not is_final:
-                verdict.should_cancel = True
-                verdict.cancel_reason = common_pb2.CANCEL_REASON_STOP_STRING
-                verdict.force_done = True
-
-            if hook is not None:
-                prev_reason = getattr(
-                    stream, "_default_abort_reason", common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
-                )
-                stream._default_abort_reason = common_pb2.CANCEL_REASON_POSTPROC_TERMINATE
-                try:
-                    apply_post_processor_hook(hook, stream, streaming=stream._streaming)
-                finally:
-                    stream._default_abort_reason = prev_reason
-                if getattr(stream, "_aborted", False) or (
-                    getattr(stream, "_done", False) and not is_final
-                ):
-                    verdict.should_cancel = True
-                    verdict.cancel_reason = common_pb2.CANCEL_REASON_POSTPROC_TERMINATE
-                    verdict.force_done = True
-            return verdict
-
         if not self._shards:
-            return _run()
+            return self._run_step(
+                stream,
+                out,
+                is_final=is_final,
+                is_request_done=is_request_done,
+                stop_index=stop_index,
+            )
         shard = self._shards[int(stream.id) % len(self._shards)]
-        return shard.submit(_run).result()
+        return shard.submit(
+            self._run_step,
+            stream,
+            out,
+            is_final=is_final,
+            is_request_done=is_request_done,
+            stop_index=stop_index,
+        ).result()
+
+    async def aprocess_sequence(
+        self,
+        stream: Any,
+        out: Any,
+        *,
+        is_final: bool,
+        is_request_done: bool = False,
+        stop_index: int = -1,
+    ) -> PostprocStepVerdict:
+        """Async variant that never blocks the shared asyncio reader loop."""
+        if not self._shards:
+            return self._run_step(
+                stream,
+                out,
+                is_final=is_final,
+                is_request_done=is_request_done,
+                stop_index=stop_index,
+            )
+        shard = self._shards[int(stream.id) % len(self._shards)]
+        fut = shard.submit(
+            self._run_step,
+            stream,
+            out,
+            is_final=is_final,
+            is_request_done=is_request_done,
+            stop_index=stop_index,
+        )
+        return await asyncio.wrap_future(fut)
 
     def close(self) -> None:
         for shard in self._shards:

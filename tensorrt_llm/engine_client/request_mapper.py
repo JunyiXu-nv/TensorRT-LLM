@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Map serving / LLM API requests into ``trtllm.serve_engine.v1.Request`` messages."""
+"""Frontend request mapper converting serving/LLM inputs into ``trtllm.serve_engine.v1.Request``."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 import numpy as np
@@ -17,61 +18,141 @@ from .interface import EngineCapabilityError
 
 _PHASE_MAP: dict[str, int] = {
     "aggregated": common_pb2.PHASE_AGGREGATED,
+    "context_and_generation": common_pb2.PHASE_AGGREGATED,
     "context_only": common_pb2.PHASE_CONTEXT_ONLY,
     "generation_only": common_pb2.PHASE_GENERATION_ONLY,
 }
 
-_SCHEDULE_STYLE_MAP: dict[str, int] = {
+_SCHEDULE_STYLE_STR_MAP: dict[str, int] = {
     "context_first": common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
     "generation_first": common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
 }
+
+
+def _resolve_schedule_style(style: Any) -> int:
+    """Map native ``DisaggScheduleStyle`` IntEnum, proto enum, or string to ``common_pb2.ScheduleStyle``."""
+    if style is None:
+        return common_pb2.SCHEDULE_STYLE_UNSPECIFIED
+    # Handle IntEnum (DisaggScheduleStyle.CONTEXT_FIRST == 0, GENERATION_FIRST == 1) by name first.
+    name = getattr(style, "name", None)
+    if isinstance(name, str):
+        key = name.lower()
+        if key in _SCHEDULE_STYLE_STR_MAP:
+            return _SCHEDULE_STYLE_STR_MAP[key]
+    if isinstance(style, str):
+        return _SCHEDULE_STYLE_STR_MAP.get(
+            style.strip().lower(), common_pb2.SCHEDULE_STYLE_UNSPECIFIED
+        )
+    if isinstance(style, int):
+        # Proto ScheduleStyle values are 1 (CONTEXT_FIRST) / 2 (GENERATION_FIRST);
+        # native DisaggScheduleStyle values are 0 / 1 (handled via .name above).
+        if style in (
+            common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+            common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+        ):
+            return style
+    return common_pb2.SCHEDULE_STYLE_UNSPECIFIED
 
 
 def _to_token_list(tokens: Any) -> list[int]:
     if tokens is None:
         return []
     if isinstance(tokens, np.ndarray):
-        return tokens.astype(np.int32).ravel().tolist()
-    if hasattr(tokens, "detach") and hasattr(tokens, "cpu"):
-        return tokens.detach().cpu().numpy().astype(np.int32).ravel().tolist()
+        return [int(t) for t in tokens.tolist()]
     return [int(t) for t in tokens]
 
 
-def _extract_stop_token_sequences(sampling_params: Any) -> list[list[int]]:
-    seqs = getattr(sampling_params, "_stop_word_ids", None)
-    if seqs:
-        return [[int(t) for t in s] for s in seqs if s]
-    raw_ids = getattr(sampling_params, "stop_token_ids", None)
-    if raw_ids:
-        return [[int(t)] for t in raw_ids]
-    return []
+def _normalize_token_sequences(
+    token_ids: Any,
+    text_words: Any,
+    tokenizer: Any,
+) -> list[list[int]]:
+    """Assemble stop/bad token sequences: explicit token_ids first, then tokenized strings."""
+    result: list[list[int]] = []
+    if token_ids is not None:
+        if isinstance(token_ids, int):
+            result.append([int(token_ids)])
+        else:
+            for item in token_ids:
+                if isinstance(item, int):
+                    result.append([int(item)])
+                elif isinstance(item, Sequence):
+                    seq = [int(t) for t in item]
+                    if seq:
+                        result.append(seq)
+    if text_words is not None and tokenizer is not None:
+        words = [text_words] if isinstance(text_words, str) else list(text_words)
+        for word in words:
+            if not word:
+                continue
+            try:
+                encoded = tokenizer.encode(word, add_special_tokens=False)
+            except TypeError:
+                encoded = tokenizer.encode(word)
+            seq = [int(t) for t in encoded]
+            if seq and seq not in result:
+                result.append(seq)
+    return result
 
 
-def _extract_bad_token_sequences(sampling_params: Any) -> list[list[int]]:
-    seqs = getattr(sampling_params, "_bad_word_ids", None)
-    if seqs:
-        return [[int(t) for t in s] for s in seqs if s]
-    return []
-
-
-def _extract_sparse_logit_bias(sampling_params: Any) -> list[tuple[int, float]]:
-    """Extract sparse ``(token_id, bias)`` pairs without constructing a dense vocab tensor."""
-    sparse = getattr(sampling_params, "logit_bias", None)
-    if isinstance(sparse, Mapping):
-        return [(int(k), float(v)) for k, v in sparse.items() if float(v) != 0.0]
-    eb = getattr(sampling_params, "embedding_bias", None)
-    if eb is None:
+def _extract_sparse_logit_bias(raw: Any) -> list[tuple[int, float]]:
+    """Extract sparse ``(token_id, bias)`` pairs without mistaking sparse tuples for dense arrays."""
+    if raw is None:
         return []
-    if hasattr(eb, "detach") and hasattr(eb, "cpu"):
-        arr = eb.detach().cpu().numpy().ravel()
+    pairs: list[tuple[int, float]] = []
+    if isinstance(raw, Mapping):
+        for tok, val in raw.items():
+            fval = float(val)
+            if fval != 0.0:
+                pairs.append((int(tok), fval))
+    elif hasattr(raw, "detach") and hasattr(raw, "cpu"):
+        arr = raw.detach().cpu().numpy().ravel()
+        nz = np.nonzero(arr)[0]
+        pairs = [(int(idx), float(arr[idx])) for idx in nz]
+    elif isinstance(raw, np.ndarray):
+        arr = raw.ravel()
+        nz = np.nonzero(arr)[0]
+        pairs = [(int(idx), float(arr[idx])) for idx in nz]
+    elif isinstance(raw, (list, tuple)):
+        if raw and isinstance(raw[0], (tuple, list)) and len(raw[0]) == 2:
+            # OpenAI / SamplingParams sparse tuple format: ((token_id, bias), ...)
+            for item in raw:
+                if not isinstance(item, (tuple, list)) or len(item) != 2:
+                    raise EngineCapabilityError(
+                        f"Malformed sparse logit_bias entry: {item!r}",
+                        field="sampling.logit_bias",
+                        code=common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                    )
+                tok_id, val = int(item[0]), float(item[1])
+                if val != 0.0:
+                    pairs.append((tok_id, val))
+        else:
+            # Dense 1D Python list of float biases indexed by token_id.
+            for idx, val in enumerate(raw):
+                fval = float(val)
+                if fval != 0.0:
+                    pairs.append((idx, fval))
     else:
-        arr = np.asarray(eb).ravel()
-    nz = np.nonzero(arr)[0]
-    return [(int(idx), float(arr[idx])) for idx in nz]
+        raise EngineCapabilityError(
+            f"Unsupported logit_bias type: {type(raw).__name__}",
+            field="sampling.logit_bias",
+            code=common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        )
+
+    seen: set[int] = set()
+    for tok_id, _ in pairs:
+        if tok_id in seen:
+            raise EngineCapabilityError(
+                f"Duplicate token_id {tok_id} in sampling.logit_bias",
+                field="sampling.logit_bias",
+                code=common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            )
+        seen.add(tok_id)
+    return pairs
 
 
 class RequestMapper:
-    """Translates high-level serving / LLM inputs into ``request_pb2.Request``."""
+    """Translates high-level serving / LLM arguments into a ``request_pb2.Request``."""
 
     def __init__(
         self,
@@ -106,34 +187,43 @@ class RequestMapper:
         encoder_input_token_ids: Any = None,
         priority: Optional[float] = None,
         kv_hints: Any = None,
-        queue_age_us: Optional[int] = None,
     ) -> tuple[request_pb2.Request, list[bytes]]:
+        """Build a proto ``Request`` plus any out-of-band ZMQ auxiliary tensor buffers."""
         if prompt_adapter_request is not None:
             raise EngineCapabilityError(
-                "prompt_adapter_request is deprecated and not carried by trtllm.serve_engine.v1",
-                code=common_pb2.ERROR_CODE_UNSUPPORTED,
+                "prompt_adapter_request is not supported by trtllm.serve_engine.v1",
                 field="prompt_adapter_request",
+                code=common_pb2.ERROR_CODE_UNSUPPORTED,
+            )
+
+        prompt_tokens = _to_token_list(prompt_token_ids)
+        if not prompt_tokens:
+            raise EngineCapabilityError(
+                "prompt_tokens must be non-empty",
+                field="prompt_tokens",
+                code=common_pb2.ERROR_CODE_INVALID_ARGUMENT,
             )
 
         aux_buffers: list[bytes] = []
         req = request_pb2.Request(
-            handle=handle,
-            request_id=request_id,
-            prompt_tokens=_to_token_list(prompt_token_ids),
-            encoder_input_tokens=_to_token_list(encoder_input_token_ids),
-            phase=common_pb2.PHASE_AGGREGATED,
+            handle=int(handle),
+            request_id=str(request_id)[:128],
+            prompt_tokens=prompt_tokens,
             streaming=bool(streaming),
         )
-        if queue_age_us is not None:
-            req.queue_age_us = int(queue_age_us)
+        if encoder_input_token_ids is not None:
+            req.encoder_input_tokens.extend(_to_token_list(encoder_input_token_ids))
 
         if sampling_params is not None:
-            self._populate_sampling_and_stop(req, sampling_params)
-            self._populate_outputs(req, sampling_params)
+            self._populate_sampling(req, sampling_params)
+            self._populate_stop(req, sampling_params)
+            self._populate_output(req, sampling_params)
             self._populate_guided(req, sampling_params)
             self._populate_processors(req, sampling_params)
         else:
             req.stop.end_id = self._resolve_end_id(None)
+            if self._default_pad_id is not None:
+                req.stop.pad_id = int(self._default_pad_id)
 
         if lora_request is not None:
             req.lora.adapter_id = int(getattr(lora_request, "lora_int_id", 0))
@@ -149,12 +239,11 @@ class RequestMapper:
         self._populate_trace(req, trace_headers)
         self._populate_disagg(req, disaggregated_params)
         self._populate_multimodal(req, multimodal_params, aux_buffers)
-
         return req, aux_buffers
 
-    def _resolve_end_id(self, sampling_params: Any) -> int:
-        if sampling_params is not None and getattr(sampling_params, "end_id", None) is not None:
-            return int(sampling_params.end_id)
+    def _resolve_end_id(self, sp: Any) -> int:
+        if sp is not None and getattr(sp, "end_id", None) is not None:
+            return int(sp.end_id)
         if self._default_end_id is not None:
             return int(self._default_end_id)
         if (
@@ -162,75 +251,105 @@ class RequestMapper:
             and getattr(self._tokenizer, "eos_token_id", None) is not None
         ):
             return int(self._tokenizer.eos_token_id)
-        return 0
+        raise EngineCapabilityError(
+            "Unable to resolve required stop.end_id from sampling_params, capabilities, or tokenizer",
+            field="stop.end_id",
+            code=common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        )
 
-    def _populate_sampling_and_stop(self, req: request_pb2.Request, sp: Any) -> None:
-        pb = req.sampling
-        if getattr(sp, "n", None) is not None:
-            pb.num_sequences = int(sp.n)
-        if getattr(sp, "best_of", None) is not None and getattr(sp, "use_beam_search", False):
-            pb.beam_width = int(sp.best_of)
-            pb.num_return_beams = int(getattr(sp, "n", sp.best_of))
-        if getattr(sp, "temperature", None) is not None:
-            pb.temperature = float(sp.temperature)
-        if getattr(sp, "top_k", None) is not None:
-            pb.top_k = int(sp.top_k)
-        if getattr(sp, "top_p", None) is not None:
-            pb.top_p = float(sp.top_p)
-        if getattr(sp, "top_p_decay", None) is not None:
-            pb.top_p_decay = float(sp.top_p_decay)
-        if getattr(sp, "top_p_min", None) is not None:
-            pb.top_p_min = float(sp.top_p_min)
-        if getattr(sp, "top_p_reset_ids", None) is not None:
-            pb.top_p_reset_ids = int(sp.top_p_reset_ids)
-        if getattr(sp, "min_p", None) is not None:
-            pb.min_p = float(sp.min_p)
-        if getattr(sp, "seed", None) is not None:
-            pb.seed = int(sp.seed)
-        if getattr(sp, "repetition_penalty", None) is not None:
-            pb.repetition_penalty = float(sp.repetition_penalty)
-        if getattr(sp, "presence_penalty", None) is not None:
-            pb.presence_penalty = float(sp.presence_penalty)
-        if getattr(sp, "frequency_penalty", None) is not None:
-            pb.frequency_penalty = float(sp.frequency_penalty)
-        if getattr(sp, "prompt_ignore_length", None) is not None:
-            pb.prompt_ignore_length = int(sp.prompt_ignore_length)
-        if getattr(sp, "no_repeat_ngram_size", None) is not None:
-            pb.no_repeat_ngram_size = int(sp.no_repeat_ngram_size)
-        if getattr(sp, "length_penalty", None) is not None:
-            pb.length_penalty = float(sp.length_penalty)
-        if getattr(sp, "early_stopping", None) is not None:
-            pb.early_stopping = int(sp.early_stopping)
-        if getattr(sp, "beam_search_diversity_rate", None) is not None:
-            pb.beam_search_diversity_rate = float(sp.beam_search_diversity_rate)
+    def _populate_sampling(self, req: request_pb2.Request, sp: Any) -> None:
+        s = req.sampling
+        n = int(getattr(sp, "n", 1) or 1)
+        best_of = getattr(sp, "best_of", None)
+        use_beam = bool(getattr(sp, "use_beam_search", False))
+        if use_beam:
+            # Beam mode: num_sequences = 1, beam_width = best_of (or n), num_return_beams = n.
+            beam_w = int(best_of or n or 1)
+            s.num_sequences = 1
+            s.beam_width = beam_w
+            s.num_return_beams = min(n, beam_w)
+        else:
+            # Sampling mode: engine generates best_of (or n) candidates; frontend selects top-n.
+            s.num_sequences = int(best_of or n or 1)
+            s.beam_width = 1
 
-        for token_id, bias in _extract_sparse_logit_bias(sp):
-            pb.logit_bias.add(token_id=token_id, bias=bias)
+        for attr, field_name, cast in (
+            ("temperature", "temperature", float),
+            ("top_k", "top_k", int),
+            ("top_p", "top_p", float),
+            ("top_p_decay", "top_p_decay", float),
+            ("top_p_min", "top_p_min", float),
+            ("top_p_reset_ids", "top_p_reset_ids", int),
+            ("min_p", "min_p", float),
+            ("seed", "seed", int),
+            ("repetition_penalty", "repetition_penalty", float),
+            ("presence_penalty", "presence_penalty", float),
+            ("frequency_penalty", "frequency_penalty", float),
+            ("prompt_ignore_length", "prompt_ignore_length", int),
+            ("no_repeat_ngram_size", "no_repeat_ngram_size", int),
+            ("length_penalty", "length_penalty", float),
+            ("early_stopping", "early_stopping", int),
+            ("beam_search_diversity_rate", "beam_search_diversity_rate", float),
+        ):
+            val = getattr(sp, attr, None)
+            if val is not None:
+                setattr(s, field_name, cast(val))
 
-        stop = req.stop
-        if getattr(sp, "max_tokens", None) is not None:
-            stop.max_tokens = int(sp.max_tokens)
-        if getattr(sp, "min_tokens", None) is not None:
-            stop.min_tokens = int(sp.min_tokens)
-        stop.end_id = self._resolve_end_id(sp)
+        raw_bias = getattr(sp, "logit_bias", None)
+        if raw_bias is None:
+            raw_bias = getattr(sp, "embedding_bias", None)
+        for tok_id, bias in _extract_sparse_logit_bias(raw_bias):
+            s.logit_bias.add(token_id=tok_id, bias=bias)
+
+        lp_mode = getattr(sp, "logprobs_mode", None)
+        if lp_mode is not None:
+            mode_str = str(getattr(lp_mode, "value", lp_mode)).lower()
+            if "processed" in mode_str:
+                s.logprobs_mode = request_pb2.LOGPROBS_MODE_PROCESSED
+            elif "raw" in mode_str:
+                s.logprobs_mode = request_pb2.LOGPROBS_MODE_RAW
+
+    def _populate_stop(self, req: request_pb2.Request, sp: Any) -> None:
+        st = req.stop
+        max_tokens = getattr(sp, "max_tokens", None)
+        if max_tokens is not None:
+            st.max_tokens = int(max_tokens)
+        min_tokens = getattr(sp, "min_tokens", None)
+        if min_tokens is not None:
+            st.min_tokens = int(min_tokens)
+        st.end_id = self._resolve_end_id(sp)
         pad_id = getattr(sp, "pad_id", None)
         if pad_id is None:
             pad_id = self._default_pad_id
         if pad_id is not None:
-            stop.pad_id = int(pad_id)
-        stop.ignore_eos = bool(getattr(sp, "ignore_eos", False))
-        for seq in _extract_stop_token_sequences(sp):
-            stop.sequences.add(tokens=seq)
-        for seq in _extract_bad_token_sequences(sp):
-            stop.bad_sequences.add(tokens=seq)
+            st.pad_id = int(pad_id)
+        st.ignore_eos = bool(getattr(sp, "ignore_eos", False))
 
-    def _populate_outputs(self, req: request_pb2.Request, sp: Any) -> None:
+        # Preserve both explicit stop_token_ids and tokenized stop strings in wire order.
+        stop_seqs = _normalize_token_sequences(
+            getattr(sp, "stop_token_ids", None),
+            getattr(sp, "stop", None),
+            self._tokenizer,
+        )
+        for seq in stop_seqs:
+            st.sequences.add(tokens=seq)
+
+        bad_seqs = _normalize_token_sequences(
+            getattr(sp, "bad_token_ids", None),
+            getattr(sp, "bad", None),
+            self._tokenizer,
+        )
+        for seq in bad_seqs:
+            st.bad_sequences.add(tokens=seq)
+
+    def _populate_output(self, req: request_pb2.Request, sp: Any) -> None:
         out = req.output
-        if getattr(sp, "logprobs", None) is not None:
-            out.logprobs = int(sp.logprobs)
-            out.logprob_rank = True
-        if getattr(sp, "prompt_logprobs", None) is not None:
-            out.prompt_logprobs = int(sp.prompt_logprobs)
+        lp = getattr(sp, "logprobs", None)
+        if lp is not None:
+            out.logprobs = int(lp)
+        plp = getattr(sp, "prompt_logprobs", None)
+        if plp is not None:
+            out.prompt_logprobs = int(plp)
         if getattr(sp, "return_context_logits", False):
             out.tensors.context_logits = True
         if getattr(sp, "return_generation_logits", False):
@@ -239,14 +358,16 @@ class RequestMapper:
             out.tensors.encoder_output = True
         if getattr(sp, "return_perf_metrics", False):
             out.metrics.perf = True
-            out.metrics.decoding_stats = True
+        if getattr(sp, "return_perf_metrics_time_breakdown", False):
+            out.metrics.time_breakdown = True
 
     def _populate_guided(self, req: request_pb2.Request, sp: Any) -> None:
         gp = getattr(sp, "guided_decoding", None)
         if gp is None:
             return
         if getattr(gp, "json", None) is not None:
-            req.guided.json_schema = str(gp.json)
+            js = gp.json
+            req.guided.json_schema = js if isinstance(js, str) else json.dumps(js)
         elif getattr(gp, "json_object", False):
             req.guided.json_object = True
         elif getattr(gp, "regex", None) is not None:
@@ -270,24 +391,30 @@ class RequestMapper:
             ):
                 toks = getattr(sp, attr, None)
                 if toks:
-                    getattr(req.thinking_budget, field_name).extend(int(t) for t in toks)
+                    getattr(req.thinking_budget, field_name).extend(_to_token_list(toks))
 
-        lps = getattr(sp, "logits_processor", None)
-        if lps is not None:
-            items = lps if isinstance(lps, (list, tuple)) else [lps]
-            for lp in items:
-                if isinstance(lp, str):
-                    req.logits_processors.append(lp)
-                elif getattr(lp, "__class__", None).__name__ == "ThinkingBudgetLogitsProcessor":
-                    if not req.HasField("thinking_budget"):
-                        req.thinking_budget.budget = int(getattr(lp, "thinking_budget", 0))
-                else:
+        # Request-level arbitrary Python callables are forbidden over the language-neutral boundary.
+        lp = getattr(sp, "logits_processor", None)
+        if lp is not None:
+            if isinstance(lp, str):
+                req.logits_processors.append(lp)
+            else:
+                raise EngineCapabilityError(
+                    "Per-request Python logits_processor callables are not supported over "
+                    "trtllm.serve_engine.v1; register a named processor at engine startup.",
+                    field="logits_processors",
+                    code=common_pb2.ERROR_CODE_UNSUPPORTED,
+                )
+        extra_procs = getattr(sp, "logits_processors", None)
+        if extra_procs:
+            for item in extra_procs:
+                if not isinstance(item, str):
                     raise EngineCapabilityError(
-                        "Arbitrary Python logits_processor callables are not supported over "
-                        "trtllm.serve_engine.v1; register a named processor on the engine instead.",
-                        code=common_pb2.ERROR_CODE_UNSUPPORTED,
+                        "logits_processors must contain registered processor names (strings).",
                         field="logits_processors",
+                        code=common_pb2.ERROR_CODE_UNSUPPORTED,
                     )
+                req.logits_processors.append(item)
 
     def _populate_scheduling(
         self,
@@ -305,25 +432,32 @@ class RequestMapper:
             dp_relax = getattr(scheduling_params, "attention_dp_relax", None)
             if dp_relax is not None:
                 req.sched.attention_dp_relax = bool(dp_relax)
-            subagent_id = getattr(scheduling_params, "subagent_affinity_id", None)
-            if subagent_id:
-                req.sched.subagent_affinity_id = str(subagent_id)
+            hierarchy = getattr(scheduling_params, "agent_hierarchy", None)
+            if hierarchy:
+                for agent_type, node_id in hierarchy:
+                    req.sched.agent_hierarchy.add(agent_type=str(agent_type), node_id=int(node_id))
         if conversation_params is not None:
-            conv_id = getattr(conversation_params, "conversation_id", None)
-            if conv_id:
-                req.sched.conversation_id = str(conv_id)
+            cid = getattr(conversation_params, "conversation_id", None)
+            if cid:
+                req.sched.conversation_id = str(cid)
 
     def _populate_kv(
         self,
         req: request_pb2.Request,
         cache_salt: Optional[str],
-        retention: Any,
+        retention_cfg: Any,
         kv_hints: Any,
     ) -> None:
         if cache_salt:
             req.kv.cache_salt = str(cache_salt)
-        if retention is not None:
-            for r in getattr(retention, "token_range_retention_configs", None) or ():
+        if retention_cfg is not None:
+            req.kv.retention.decode_priority = int(
+                getattr(retention_cfg, "decode_retention_priority", 35)
+            )
+            decode_dur = getattr(retention_cfg, "decode_duration_ms", None)
+            if decode_dur is not None:
+                req.kv.retention.decode_duration_ms = int(decode_dur)
+            for r in getattr(retention_cfg, "token_range_retention_configs", ()) or ():
                 entry = req.kv.retention.ranges.add(
                     token_start=int(r.token_start),
                     priority=int(r.priority),
@@ -332,36 +466,51 @@ class RequestMapper:
                     entry.token_end = int(r.token_end)
                 if getattr(r, "duration_ms", None) is not None:
                     entry.duration_ms = int(r.duration_ms)
-        if kv_hints is not None and isinstance(kv_hints, Mapping):
-            req.kv.hints.protocol_version = str(kv_hints.get("protocol_version", "0.1"))
-            if "message_id" in kv_hints:
-                req.kv.hints.message_id = str(kv_hints["message_id"])
+        if kv_hints is not None:
+            req.kv.hints.protocol_version = str(getattr(kv_hints, "protocol_version", "0.1"))
+            req.kv.hints.message_id = str(getattr(kv_hints, "message_id", ""))
+            for act in getattr(kv_hints, "actions", ()) or ():
+                payload = getattr(act, "payload", {})
+                payload_bytes = (
+                    payload
+                    if isinstance(payload, bytes)
+                    else json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                )
+                req.kv.hints.actions.add(
+                    action_id=str(getattr(act, "action_id", "")),
+                    action_type=str(getattr(act, "action_type", "")),
+                    action_version=str(getattr(act, "action_version", "")),
+                    payload=payload_bytes,
+                )
 
     def _populate_trace(
         self, req: request_pb2.Request, trace_headers: Optional[Mapping[str, str]]
     ) -> None:
         if not trace_headers:
             return
-        tp = trace_headers.get("traceparent")
-        if tp:
-            req.trace.traceparent = str(tp)
-        ts = trace_headers.get("tracestate")
-        if ts:
-            req.trace.tracestate = str(ts)
+        if "traceparent" in trace_headers:
+            req.trace.traceparent = str(trace_headers["traceparent"])
+        if "tracestate" in trace_headers:
+            req.trace.tracestate = str(trace_headers["tracestate"])
 
     def _populate_disagg(self, req: request_pb2.Request, dp: Any) -> None:
         if dp is None:
             return
-        req_type = getattr(dp, "request_type", None)
-        if req_type in _PHASE_MAP:
-            req.phase = _PHASE_MAP[req_type]
-        if getattr(dp, "disagg_request_id", None) is not None:
-            req.disagg.request_id = int(dp.disagg_request_id)
+        req_type = str(getattr(dp, "request_type", "aggregated") or "aggregated").lower()
+        req.phase = _PHASE_MAP.get(req_type, common_pb2.PHASE_AGGREGATED)
+        if req.phase == common_pb2.PHASE_AGGREGATED:
+            return
+        orig_elapsed = getattr(dp, "orig_elapsed_s", None)
+        if orig_elapsed is not None:
+            req.queue_age_us = max(0, int(float(orig_elapsed) * 1_000_000))
+        disagg_id = getattr(dp, "disagg_request_id", None)
+        if disagg_id is not None:
+            req.disagg.request_id = int(disagg_id)
         style = getattr(dp, "schedule_style", None)
         if style is not None:
-            style_str = str(getattr(style, "value", style)).lower()
-            if style_str in _SCHEDULE_STYLE_MAP:
-                req.disagg.schedule_style = _SCHEDULE_STYLE_MAP[style_str]
+            resolved_style = _resolve_schedule_style(style)
+            if resolved_style != common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
+                req.disagg.schedule_style = resolved_style
         signed_b64 = getattr(dp, "signed_handoff_b64", None)
         if signed_b64:
             req.disagg.handoff.CopyFrom(decode_signed_handoff_b64(signed_b64))
@@ -371,13 +520,13 @@ class RequestMapper:
                 if handoff_inner.disagg_request_id:
                     req.disagg.request_id = int(handoff_inner.disagg_request_id)
         elif req.phase == common_pb2.PHASE_GENERATION_ONLY:
-            # Build an unsigned KvHandoff envelope when migrating from legacy DisaggregatedParams fields.
             handoff = disagg_pb2.KvHandoff(
                 disagg_request_id=int(getattr(dp, "disagg_request_id", 0) or 0),
                 ctx_engine_request_id=int(getattr(dp, "ctx_request_id", 0) or 0),
                 ctx_endpoint=str(getattr(dp, "ctx_info_endpoint", "") or ""),
-                first_gen_tokens=[int(t) for t in (getattr(dp, "first_gen_tokens", None) or ())],
-                draft_tokens=[int(t) for t in (getattr(dp, "draft_tokens", None) or ())],
+                first_gen_tokens=_to_token_list(getattr(dp, "first_gen_tokens", None)),
+                draft_tokens=_to_token_list(getattr(dp, "draft_tokens", None)),
+                schedule_style=req.disagg.schedule_style,
             )
             if getattr(dp, "ctx_dp_rank", None) is not None:
                 handoff.ctx_dp_rank = int(dp.ctx_dp_rank)
@@ -431,17 +580,9 @@ class RequestMapper:
             return
         req.mm.mode = request_pb2.MULTIMODAL_MODE_PREPROCESSED
         for key, value in mm_data.items():
-            if hasattr(value, "detach") and hasattr(value, "cpu"):
-                arr = value.detach().cpu().numpy()
-                mi = req.mm.model_inputs.add(path=str(key))
-                mi.tensor.CopyFrom(
-                    encode_tensor_ref(
-                        arr,
-                        aux_buffers=aux_buffers,
-                        max_inline_bytes=self._max_inline_tensor_bytes,
-                    )
-                )
-            elif isinstance(value, np.ndarray):
+            if (hasattr(value, "detach") and hasattr(value, "cpu")) or isinstance(
+                value, np.ndarray
+            ):
                 mi = req.mm.model_inputs.add(path=str(key))
                 mi.tensor.CopyFrom(
                     encode_tensor_ref(

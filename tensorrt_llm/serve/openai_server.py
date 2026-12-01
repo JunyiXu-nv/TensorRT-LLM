@@ -1852,7 +1852,10 @@ class OpenAIServer(_VideoRoutesMixin):
 
     async def data_transceiver_state(self) -> JSONResponse:
         """Return the serialized DataTransceiverState as base64-encoded JSON."""
-        state = self.generator.get_data_transceiver_state()
+        if hasattr(self.generator, "aget_data_transceiver_state"):
+            state = await self.generator.aget_data_transceiver_state()
+        else:
+            state = self.generator.get_data_transceiver_state()
         if not state:
             return JSONResponse(
                 status_code=404,
@@ -1928,10 +1931,55 @@ class OpenAIServer(_VideoRoutesMixin):
     async def release_disagg_handoffs(self,
                                       raw_request: Request) -> JSONResponse:
         """Release ctx-side disagg handoffs via ``ControlService.ReleaseHandoffs``."""
+        import hmac
+
+        expected_key = (getattr(self, "_runtime_control_api_key", None)
+                        or getattr(self, "runtime_control_api_key", None)
+                        or getattr(self, "_internal_disagg_auth_key", None))
+        if not expected_key:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "Internal release_handoffs requires an auth key"
+                },
+            )
+        provided = raw_request.headers.get("x-internal-auth")
+        if not provided:
+            auth_hdr = raw_request.headers.get("authorization", "")
+            if auth_hdr.lower().startswith("bearer "):
+                provided = auth_hdr[7:].strip()
+        if not provided or not hmac.compare_digest(
+                str(provided).encode("utf-8"),
+                str(expected_key).encode("utf-8")):
+            return JSONResponse(
+                status_code=401,
+                content={"error": "Unauthorized release_handoffs request"},
+            )
         payload = await raw_request.json()
-        keys = [(str(item.get("ctx_instance_id",
-                              "")), int(item["disagg_request_id"]))
-                for item in payload.get("items", [])]
+        if not isinstance(payload, dict) or not isinstance(
+                payload.get("items"), list):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "Expected JSON object with 'items' list"},
+            )
+        items = payload["items"]
+        if len(items) > 256:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "Too many handoff keys (max 256)"},
+            )
+        keys = []
+        for item in items:
+            if not isinstance(item, dict) or "disagg_request_id" not in item:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error":
+                        "Each item requires integer 'disagg_request_id'"
+                    },
+                )
+            keys.append((str(item.get("ctx_instance_id",
+                                      "")), int(item["disagg_request_id"])))
         resp = await self.generator.release_handoffs(keys)
         return JSONResponse(
             content={
@@ -2809,6 +2857,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # If internal executor error is raised, shutdown the server
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
+        except EngineProtocolError:
+            raise
         except ValueError as e:
             return self.create_error_response(str(e))
         except Exception as e:
@@ -3255,6 +3305,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # If internal executor error is raised, shutdown the server
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
+        except EngineProtocolError:
+            raise
         except Exception as e:
             logger.error(traceback.format_exc())
             return self.create_error_response(str(e))
@@ -3487,6 +3539,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # If internal executor error is raised, shutdown the server
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
+        except EngineProtocolError:
+            raise
         except Exception as e:
             logger.error(traceback.format_exc())
             return self.create_error_response(str(e))
@@ -3936,6 +3990,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # If internal executor error is raised, shutdown the server
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
+        except EngineProtocolError:
+            raise
         except Exception as e:
             logger.error(traceback.format_exc())
             return self.create_error_response(str(e))

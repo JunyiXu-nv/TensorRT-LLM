@@ -783,6 +783,8 @@ def _build_proto_engine_facade_from_endpoint(endpoint_spec: str, model: str,
     from types import SimpleNamespace
 
     from tensorrt_llm.engine_client import ProtoEngineFacade, ZmqEngineTransport
+    from tensorrt_llm.engine_client.postprocessor_hook import \
+        resolve_post_processor_hook
     from tensorrt_llm.tokenizer import load_hf_tokenizer
 
     if os.path.isfile(endpoint_spec):
@@ -804,21 +806,29 @@ def _build_proto_engine_facade_from_endpoint(endpoint_spec: str, model: str,
         model,
         trust_remote_code=bool(llm_args.get("trust_remote_code", False)),
     )
+    raw_hook = llm_args.get("post_processor_hook", None)
+    resolved_hook = resolve_post_processor_hook(raw_hook) if raw_hook else None
+    num_pp = int(llm_args.get("num_postprocess_workers", 0))
     args_ns = SimpleNamespace(
         model=model,
         backend=llm_args.get("backend", "pytorch"),
+        dtype=llm_args.get("dtype", "auto"),
         trust_remote_code=bool(llm_args.get("trust_remote_code", False)),
         checkpoint_format=llm_args.get("checkpoint_format", None),
         reasoning_parser=llm_args.get("reasoning_parser", None),
         guided_decoding_backend=llm_args.get("guided_decoding_backend", None),
-        post_processor_hook=llm_args.get("post_processor_hook", None),
+        post_processor_hook=raw_hook,
         return_perf_metrics=bool(llm_args.get("return_perf_metrics", False)),
         enable_iter_perf_stats=bool(llm_args.get("enable_iter_perf_stats",
                                                  True)),
-        num_postprocess_workers=int(llm_args.get("num_postprocess_workers", 0)),
+        num_postprocess_workers=
+        0,  # FrontendPostprocPool owns postproc on Proto path.
         max_beam_width=int(llm_args.get("max_beam_width", 1)),
         gather_generation_logits=bool(
             llm_args.get("gather_generation_logits", False)),
+        cache_transceiver_config=llm_args.get("cache_transceiver_config", None),
+        kv_cache_config=llm_args.get("kv_cache_config", None),
+        encode_only=False,
         serve_graceful_shutdown_timeout_s=float(
             llm_args.get("serve_graceful_shutdown_timeout_s", 30.0)),
     )
@@ -832,6 +842,8 @@ def _build_proto_engine_facade_from_endpoint(endpoint_spec: str, model: str,
         transport,
         tokenizer=tokenizer,
         args=args_ns,
+        post_processor_hook=resolved_hook,
+        num_postproc_workers=num_pp,
         model_dir=model,
     )
 
@@ -961,6 +973,12 @@ def launch_server(
                   owns_engine=not multi_frontend.is_attached_frontend)):
             proto_endpoint = os.getenv("TRTLLM_ENGINE_ENDPOINT", "").strip()
             if proto_endpoint:
+                if multi_frontend.is_launcher:
+                    raise click.UsageError(
+                        "TRTLLM_ENGINE_ENDPOINT attaches to an external engine and cannot be "
+                        "combined with launcher-spawned num_serve_frontends > 1; launch "
+                        "independent frontend processes with distinct TLLM_EXECUTOR_FRONTEND_ID."
+                    )
                 llm = _build_proto_engine_facade_from_endpoint(
                     proto_endpoint, model, llm_args)
             elif backend == 'pytorch':

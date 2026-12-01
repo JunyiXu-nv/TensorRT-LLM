@@ -133,9 +133,22 @@ def unpack_control_frames(
     tag = frames[0]
     payload = list(frames[1:])
     verify_wire_hmac(hmac_key, tag, payload)
-    method = ControlMethod(payload[0][0])
+    if len(payload[0]) != 1:
+        raise WireFramingError(
+            f"Malformed ZMQ control method byte: expected 1 byte, got {len(payload[0])}"
+        )
+    if len(payload[1]) != _CALL_ID_STRUCT.size:
+        raise WireFramingError(
+            f"Malformed ZMQ control call_id: expected 8 bytes, got {len(payload[1])}"
+        )
+    if payload[2] not in (CTRL_STATUS_OK, CTRL_STATUS_ERR):
+        raise WireFramingError(f"Invalid ZMQ control status byte: {payload[2]!r}")
+    try:
+        method = ControlMethod(payload[0][0])
+    except ValueError as exc:
+        raise WireFramingError(f"Unknown ZMQ control method id: {payload[0][0]}") from exc
     (call_id,) = _CALL_ID_STRUCT.unpack(payload[1])
-    is_error = payload[2] != CTRL_STATUS_OK
+    is_error = payload[2] == CTRL_STATUS_ERR
     return method, call_id, is_error, payload[3]
 
 

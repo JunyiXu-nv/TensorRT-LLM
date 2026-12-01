@@ -3,7 +3,7 @@
 """Language-neutral, pickle-free ZMQ transport for ``trtllm.serve_engine.v1``.
 
 Wire format (all multi-part ZMQ frames, zero pickle):
-  Session channel (DEALER with frontend_id identity <-> rank0 ROUTER):
+  Session channel (DEALER with connection-unique identity <-> rank0 ROUTER):
     [hmac_sha256_32B, msg_kind_1B, proto_bytes, aux_tensor_0, aux_tensor_1, ...]
       msg_kind = 0x01: ClientMessage (frontend -> engine) / ServerMessage (engine -> frontend)
 
@@ -16,10 +16,13 @@ Wire format (all multi-part ZMQ frames, zero pickle):
 from __future__ import annotations
 
 import asyncio
+import time
+import uuid
 from typing import Any, Optional, Sequence
 
 import zmq
 import zmq.asyncio
+from google.protobuf.message import DecodeError
 
 from tensorrt_llm.contracts.serve_engine.v1 import common_pb2, session_pb2
 from tensorrt_llm.contracts.serve_engine.v1.zmq_wire import (
@@ -40,6 +43,8 @@ from tensorrt_llm.contracts.serve_engine.v1.zmq_wire import (
 from .interface import EngineProtocolError, EngineTransportError
 
 _CLOSE_LINGER_MS = 1000
+_DEFAULT_SESSION_HWM = 2048
+_DEFAULT_CONTROL_HWM = 256
 
 
 class ZmqEngineTransport:
@@ -52,6 +57,8 @@ class ZmqEngineTransport:
         control_addr: str,
         hmac_key: bytes,
         frontend_id: int = 0,
+        session_hwm: int = _DEFAULT_SESSION_HWM,
+        control_hwm: int = _DEFAULT_CONTROL_HWM,
         ctx: Optional[zmq.asyncio.Context] = None,
     ) -> None:
         if not hmac_key:
@@ -63,23 +70,30 @@ class ZmqEngineTransport:
         self._owns_ctx = ctx is None
         self._ctx = ctx or zmq.asyncio.Context()
 
-        identity = f"frontend-{frontend_id}".encode("ascii")
+        # Connection-unique identity prevents stale pre-restart ROUTER frames from colliding.
+        conn_nonce = uuid.uuid4().hex[:12]
+        self._identity = f"frontend-{frontend_id}-{conn_nonce}".encode("ascii")
+
         self._session_sock = self._ctx.socket(zmq.DEALER)
-        self._session_sock.setsockopt(zmq.IDENTITY, identity)
+        self._session_sock.setsockopt(zmq.IDENTITY, self._identity)
         self._session_sock.setsockopt(zmq.LINGER, _CLOSE_LINGER_MS)
-        self._session_sock.set_hwm(0)
+        self._session_sock.set_hwm(session_hwm)
         self._session_sock.connect(session_addr)
 
         self._control_sock = self._ctx.socket(zmq.DEALER)
-        self._control_sock.setsockopt(zmq.IDENTITY, identity)
+        self._control_sock.setsockopt(zmq.IDENTITY, self._identity)
         self._control_sock.setsockopt(zmq.LINGER, _CLOSE_LINGER_MS)
-        self._control_sock.set_hwm(0)
+        self._control_sock.set_hwm(control_hwm)
         self._control_sock.connect(control_addr)
 
         self._send_lock = asyncio.Lock()
         self._control_lock = asyncio.Lock()
         self._next_call_id = 1
         self._closed = False
+
+    @property
+    def identity(self) -> bytes:
+        return self._identity
 
     async def open_session(
         self,
@@ -105,7 +119,10 @@ class ZmqEngineTransport:
             raise EngineTransportError("ZmqEngineTransport is closed")
         frames = pack_session_frames(self._hmac_key, msg.SerializeToString(), aux_buffers)
         async with self._send_lock:
-            await self._session_sock.send_multipart(frames, copy=False)
+            try:
+                await self._session_sock.send_multipart(frames, copy=False)
+            except zmq.ZMQError as exc:
+                raise EngineTransportError(f"ZMQ session send failed: {exc}") from exc
 
     async def recv_server_message(
         self,
@@ -117,7 +134,9 @@ class ZmqEngineTransport:
         try:
             raw_frames = await (asyncio.wait_for(coro, timeout=timeout) if timeout else coro)
         except asyncio.TimeoutError as exc:
-            raise EngineTransportError("Timed out waiting for engine ServerMessage") from exc
+            raise EngineTransportError(
+                "Timed out waiting for engine ServerMessage", engine_fatal=False
+            ) from exc
         except zmq.ZMQError as exc:
             raise EngineTransportError(f"ZMQ session recv failed: {exc}") from exc
         try:
@@ -125,7 +144,12 @@ class ZmqEngineTransport:
         except WireFramingError as exc:
             raise EngineTransportError(str(exc), engine_fatal=False) from exc
         msg = session_pb2.ServerMessage()
-        msg.ParseFromString(proto_bytes)
+        try:
+            msg.ParseFromString(proto_bytes)
+        except DecodeError as exc:
+            raise EngineTransportError(
+                f"Malformed ServerMessage protobuf: {exc}", engine_fatal=False
+            ) from exc
         return msg, aux_buffers
 
     async def call_control(
@@ -143,38 +167,67 @@ class ZmqEngineTransport:
             frames = pack_control_frames(
                 self._hmac_key, method, call_id, request.SerializeToString()
             )
-            await self._control_sock.send_multipart(frames)
             try:
-                raw_reply = await asyncio.wait_for(
-                    self._control_sock.recv_multipart(), timeout=timeout
-                )
-            except asyncio.TimeoutError as exc:
-                raise EngineTransportError(
-                    f"Control RPC {method.name} timed out after {timeout}s", engine_fatal=False
-                ) from exc
+                await self._control_sock.send_multipart(frames)
             except zmq.ZMQError as exc:
-                raise EngineTransportError(f"Control RPC {method.name} failed: {exc}") from exc
+                raise EngineTransportError(f"Control RPC {method.name} send failed: {exc}") from exc
 
-        try:
-            resp_method, resp_call_id, is_error, body = unpack_control_frames(
-                self._hmac_key, raw_reply
-            )
-        except WireFramingError as exc:
-            raise EngineTransportError(str(exc), engine_fatal=False) from exc
-        if resp_method != method or resp_call_id != call_id:
-            raise EngineTransportError(
-                f"Mismatched control reply: expected ({method.name}, {call_id}), "
-                f"got ({resp_method.name}, {resp_call_id})",
-                engine_fatal=False,
-            )
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise EngineTransportError(
+                        f"Control RPC {method.name} timed out after {timeout}s",
+                        engine_fatal=False,
+                    )
+                try:
+                    raw_reply = await asyncio.wait_for(
+                        self._control_sock.recv_multipart(), timeout=remaining
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise EngineTransportError(
+                        f"Control RPC {method.name} timed out after {timeout}s",
+                        engine_fatal=False,
+                    ) from exc
+                except zmq.ZMQError as exc:
+                    raise EngineTransportError(f"Control RPC {method.name} failed: {exc}") from exc
+
+                try:
+                    resp_method, resp_call_id, is_error, body = unpack_control_frames(
+                        self._hmac_key, raw_reply
+                    )
+                except WireFramingError as exc:
+                    raise EngineTransportError(str(exc), engine_fatal=False) from exc
+
+                # Discard stale replies from previously timed-out RPCs instead of poisoning this call.
+                if resp_call_id < call_id:
+                    continue
+                if resp_call_id != call_id or resp_method != method:
+                    raise EngineTransportError(
+                        f"Mismatched control reply: expected ({method.name}, {call_id}), "
+                        f"got ({resp_method.name}, {resp_call_id})",
+                        engine_fatal=False,
+                    )
+                break
+
         if is_error:
             err = common_pb2.ErrorInfo()
-            err.ParseFromString(body)
+            try:
+                err.ParseFromString(body)
+            except DecodeError as exc:
+                raise EngineTransportError(
+                    f"Malformed ErrorInfo in control reply: {exc}", engine_fatal=False
+                ) from exc
             raise EngineProtocolError.from_proto(err)
 
         resp_cls = CONTROL_RESPONSE_TYPES[method]
         resp = resp_cls()
-        resp.ParseFromString(body)
+        try:
+            resp.ParseFromString(body)
+        except DecodeError as exc:
+            raise EngineTransportError(
+                f"Malformed {resp_cls.__name__} in control reply: {exc}", engine_fatal=False
+            ) from exc
         return resp
 
     async def aclose(self) -> None:

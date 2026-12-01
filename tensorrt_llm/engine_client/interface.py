@@ -1,105 +1,130 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Protocol-facing client interface and typed errors for ``tensorrt_llm.engine_client``."""
+"""Frontend <-> Engine client contract interface and protocol exception types.
+
+Intentionally avoids eagerly importing generated protobuf bindings so default serving
+paths remain independent of the protobuf runtime minor version.
+"""
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping
 from typing import Any, Optional, Protocol, runtime_checkable
 
-from tensorrt_llm.contracts.serve_engine.v1 import common_pb2, control_pb2
+# Numeric ErrorCode constants matching trtllm.serve_engine.v1.common.ErrorCode.
+_ERR_INVALID_ARGUMENT = 1
+_ERR_UNSUPPORTED = 2
+_ERR_CONTEXT_TOO_LONG = 3
+_ERR_DUPLICATE_HANDLE = 4
+_ERR_OVERLOADED = 5
+_ERR_DRAINING = 6
+_ERR_LORA_NOT_LOADED = 7
+_ERR_LORA_CONFLICT = 8
+_ERR_LORA_LOAD_FAILED = 9
+_ERR_ENGINE_DEAD = 10
+_ERR_SLOW_CONSUMER = 11
+_ERR_BLOB_UNAVAILABLE = 12
+_ERR_INTERNAL = 13
+_ERR_DISAGG_UNAVAILABLE = 100
+_ERR_PHASE_NOT_SUPPORTED = 101
+_ERR_HANDOFF_INVALID = 102
+_ERR_UNSUPPORTED_IN_DISAGG = 103
+_ERR_ALREADY_EXISTS = 104
+_ERR_PEER_INCOMPATIBLE = 105
+_ERR_HANDOFF_NOT_FOUND = 106
+_ERR_PEER_UNREACHABLE = 107
+_ERR_KV_TRANSFER_FAILED = 108
+_ERR_KV_TRANSFER_TIMEOUT = 109
 
-_ERROR_CODE_TO_HTTP: dict[int, int] = {
-    common_pb2.ERROR_CODE_INVALID_ARGUMENT: 400,
-    common_pb2.ERROR_CODE_UNSUPPORTED: 400,
-    common_pb2.ERROR_CODE_CONTEXT_TOO_LONG: 400,
-    common_pb2.ERROR_CODE_DUPLICATE_HANDLE: 409,
-    common_pb2.ERROR_CODE_OVERLOADED: 503,
-    common_pb2.ERROR_CODE_DRAINING: 503,
-    common_pb2.ERROR_CODE_LORA_NOT_LOADED: 404,
-    common_pb2.ERROR_CODE_LORA_CONFLICT: 409,
-    common_pb2.ERROR_CODE_LORA_LOAD_FAILED: 400,
-    common_pb2.ERROR_CODE_ENGINE_DEAD: 503,
-    common_pb2.ERROR_CODE_SLOW_CONSUMER: 503,
-    common_pb2.ERROR_CODE_BLOB_UNAVAILABLE: 410,
-    common_pb2.ERROR_CODE_INTERNAL: 500,
-    common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE: 503,
-    common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED: 400,
-    common_pb2.ERROR_CODE_HANDOFF_INVALID: 400,
-    common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG: 400,
-    common_pb2.ERROR_CODE_ALREADY_EXISTS: 409,
-    common_pb2.ERROR_CODE_PEER_INCOMPATIBLE: 400,
-    common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND: 404,
-    common_pb2.ERROR_CODE_PEER_UNREACHABLE: 502,
-    common_pb2.ERROR_CODE_KV_TRANSFER_FAILED: 502,
-    common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT: 504,
+# Canonical HTTP status code mapping per trtllm/serve_engine/v1/common.proto.
+ERROR_CODE_TO_HTTP_STATUS: dict[int, int] = {
+    _ERR_INVALID_ARGUMENT: 400,
+    _ERR_UNSUPPORTED: 400,
+    _ERR_CONTEXT_TOO_LONG: 400,
+    _ERR_DUPLICATE_HANDLE: 500,
+    _ERR_OVERLOADED: 503,
+    _ERR_DRAINING: 503,
+    _ERR_LORA_NOT_LOADED: 400,
+    _ERR_LORA_CONFLICT: 400,
+    _ERR_LORA_LOAD_FAILED: 400,
+    _ERR_ENGINE_DEAD: 503,
+    _ERR_SLOW_CONSUMER: 503,
+    _ERR_BLOB_UNAVAILABLE: 400,
+    _ERR_INTERNAL: 500,
+    _ERR_DISAGG_UNAVAILABLE: 503,
+    _ERR_PHASE_NOT_SUPPORTED: 400,
+    _ERR_HANDOFF_INVALID: 400,
+    _ERR_UNSUPPORTED_IN_DISAGG: 400,
+    _ERR_ALREADY_EXISTS: 409,
+    _ERR_PEER_INCOMPATIBLE: 500,
+    _ERR_HANDOFF_NOT_FOUND: 503,
+    _ERR_PEER_UNREACHABLE: 503,
+    _ERR_KV_TRANSFER_FAILED: 503,
+    _ERR_KV_TRANSFER_TIMEOUT: 504,
 }
 
 
-def http_status_for_error_code(code: int) -> int:
-    """Map a ``trtllm.serve_engine.v1.ErrorCode`` enum value to an HTTP status code."""
-    return _ERROR_CODE_TO_HTTP.get(code, 500)
-
-
 class EngineProtocolError(RuntimeError):
-    """Typed error surfaced by the serve-engine protocol boundary."""
+    """Structured error raised from protocol validation, SubmitAck, or Frame ErrorInfo."""
 
     def __init__(
         self,
         message: str,
         *,
-        code: int = common_pb2.ERROR_CODE_INTERNAL,
-        field: str = "",
+        code: int = _ERR_INTERNAL,
+        field: Optional[str] = None,
+        retry_scope: int = 0,
         engine_fatal: bool = False,
     ) -> None:
         super().__init__(message)
-        self.code = code
+        self.code = int(code)
         self.field = field
-        self.engine_fatal = engine_fatal
-        self.http_status = http_status_for_error_code(code)
+        self.retry_scope = int(retry_scope)
+        self.engine_fatal = bool(engine_fatal)
+
+    @property
+    def http_status(self) -> int:
+        return ERROR_CODE_TO_HTTP_STATUS.get(self.code, 500)
 
     @classmethod
-    def from_proto(cls, info: common_pb2.ErrorInfo) -> "EngineProtocolError":
+    def from_proto(cls, err: Any) -> "EngineProtocolError":
+        field = err.field if err.HasField("field") else None
         return cls(
-            info.message or common_pb2.ErrorCode.Name(info.code),
-            code=info.code,
-            field=info.field,
-            engine_fatal=info.engine_fatal,
+            err.message or f"Engine error code {err.code}",
+            code=err.code,
+            field=field,
+            retry_scope=err.retry_scope,
+            engine_fatal=err.engine_fatal,
         )
 
 
 class EngineCapabilityError(EngineProtocolError):
-    """Raised synchronously before submission when a request violates ``Capabilities``."""
+    """Raised synchronously on the frontend when a request violates engine Capabilities."""
 
     def __init__(
         self,
         message: str,
         *,
-        code: int = common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-        field: str = "",
+        field: Optional[str] = None,
+        code: int = _ERR_UNSUPPORTED,
     ) -> None:
-        super().__init__(message, code=code, field=field, engine_fatal=False)
+        super().__init__(message, code=code, field=field)
 
 
 class EngineTransportError(EngineProtocolError):
-    """Raised when the underlying ZMQ or gRPC transport fails or disconnects."""
+    """Raised when the underlying transport (ZMQ or gRPC) fails or closes unexpectedly."""
 
     def __init__(self, message: str, *, engine_fatal: bool = True) -> None:
         super().__init__(
             message,
-            code=common_pb2.ERROR_CODE_ENGINE_DEAD,
+            code=_ERR_ENGINE_DEAD,
             engine_fatal=engine_fatal,
         )
 
 
 @runtime_checkable
 class EngineClientInterface(Protocol):
-    """Narrow async interface consumed by ``tensorrt_llm.serve`` frontends.
-
-    Satisfied by ``ProtoEngineFacade`` (speaking ``trtllm.serve_engine.v1`` over ZMQ
-    or gRPC) and kept duck-type compatible with the legacy ``LLM`` serving surface so
-    ``OpenAIServer`` can switch between them via an opt-in flag.
-    """
+    """Minimal frontend-to-engine facade consumed by ``tensorrt_llm/serve/``."""
 
     tokenizer: Any
     args: Any
@@ -124,8 +149,6 @@ class EngineClientInterface(Protocol):
 
     def check_health(self) -> bool: ...
 
-    async def acheck_health(self, *, probe: bool = False) -> control_pb2.HealthResponse: ...
-
     def get_stats(self, timeout: Optional[float] = 2) -> list[dict[str, Any]]: ...
 
     def get_stats_async(self, timeout: Optional[float] = None) -> AsyncIterator[dict[str, Any]]: ...
@@ -146,20 +169,13 @@ class EngineClientInterface(Protocol):
 
     def stop_profile(self) -> None: ...
 
-    async def collective_rpc(
-        self,
-        method: str,
-        args: tuple[Any, ...] = (),
-        kwargs: Optional[dict[str, Any]] = None,
-    ) -> Any: ...
-
     def shutdown(self) -> None: ...
 
 
 __all__ = [
+    "ERROR_CODE_TO_HTTP_STATUS",
     "EngineCapabilityError",
     "EngineClientInterface",
     "EngineProtocolError",
     "EngineTransportError",
-    "http_status_for_error_code",
 ]

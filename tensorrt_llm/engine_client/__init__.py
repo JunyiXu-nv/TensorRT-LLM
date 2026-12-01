@@ -1,39 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+"""Top-level ``tensorrt_llm.engine_client`` package.
 
-from .capabilities import CapabilityGate
+Optional ``trtllm.serve_engine.v1`` Proto-over-ZMQ modules are loaded lazily via
+``__getattr__`` so default serving paths never eagerly import generated protobuf
+bindings at startup.
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
 from .executor import CppExecutorError, GenerationExecutor
-from .facade import ProtoCompletionOutput, ProtoEngineFacade, ProtoGenerationStream
-from .frame_decoder import (
-    DecodedFrame,
-    DecodedRow,
-    DecodedTokenLogprob,
-    FrameBuilder,
-    decode_frame,
-    decode_tensor_ref,
-    encode_tensor_ref,
-)
-from .handoff import (
-    HandoffReleaseTracker,
-    build_gen_disagg_params,
-    decode_rendezvous_ticket_b64,
-    decode_signed_handoff_b64,
-    encode_rendezvous_ticket_b64,
-    encode_signed_handoff_b64,
-    extract_handoff_key,
-)
-from .interface import (
-    EngineCapabilityError,
-    EngineClientInterface,
-    EngineProtocolError,
-    EngineTransportError,
-)
-from .postproc_pool import (
-    FrontendPostprocPool,
-    PostprocStepVerdict,
-    extract_final_metrics,
-    select_best_of_outputs,
-)
 from .postproc_worker import PostprocWorker
 from .postprocessor_hook import (
     PostProcessorHook,
@@ -45,7 +24,6 @@ from .postprocessor_hook import (
 )
 from .prompt_tail import PromptTailPolicy
 from .proxy import GenerationExecutorFrontendProxy, GenerationExecutorProxy
-from .request_mapper import RequestMapper
 from .result import (
     CompletionOutput,
     DetokenizedGenerationResultBase,
@@ -53,8 +31,52 @@ from .result import (
     GenerationResultBase,
     IterationResult,
 )
-from .transport import ControlMethod, EngineTransport
-from .transport_zmq import ZmqEngineTransport
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "CapabilityGate": (".capabilities", "CapabilityGate"),
+    "ControlMethod": (".transport", "ControlMethod"),
+    "DecodedFrame": (".frame_decoder", "DecodedFrame"),
+    "DecodedRow": (".frame_decoder", "DecodedRow"),
+    "DecodedTokenLogprob": (".frame_decoder", "DecodedTokenLogprob"),
+    "EngineCapabilityError": (".interface", "EngineCapabilityError"),
+    "EngineClientInterface": (".interface", "EngineClientInterface"),
+    "EngineProtocolError": (".interface", "EngineProtocolError"),
+    "EngineTransport": (".transport", "EngineTransport"),
+    "EngineTransportError": (".interface", "EngineTransportError"),
+    "FrameBuilder": (".frame_decoder", "FrameBuilder"),
+    "FrontendPostprocPool": (".postproc_pool", "FrontendPostprocPool"),
+    "HandoffReleaseTracker": (".handoff", "HandoffReleaseTracker"),
+    "PostprocStepVerdict": (".postproc_pool", "PostprocStepVerdict"),
+    "ProtoCompletionOutput": (".facade", "ProtoCompletionOutput"),
+    "ProtoEngineFacade": (".facade", "ProtoEngineFacade"),
+    "ProtoGenerationStream": (".facade", "ProtoGenerationStream"),
+    "RequestMapper": (".request_mapper", "RequestMapper"),
+    "ZmqEngineTransport": (".transport_zmq", "ZmqEngineTransport"),
+    "build_gen_disagg_params": (".handoff", "build_gen_disagg_params"),
+    "decode_frame": (".frame_decoder", "decode_frame"),
+    "decode_rendezvous_ticket_b64": (".handoff", "decode_rendezvous_ticket_b64"),
+    "decode_signed_handoff_b64": (".handoff", "decode_signed_handoff_b64"),
+    "decode_tensor_ref": (".frame_decoder", "decode_tensor_ref"),
+    "encode_rendezvous_ticket_b64": (".handoff", "encode_rendezvous_ticket_b64"),
+    "encode_signed_handoff_b64": (".handoff", "encode_signed_handoff_b64"),
+    "encode_tensor_ref": (".frame_decoder", "encode_tensor_ref"),
+    "extract_final_metrics": (".postproc_pool", "extract_final_metrics"),
+    "extract_handoff_key": (".handoff", "extract_handoff_key"),
+    "rebase_request_tensor_refs": (".frame_decoder", "rebase_request_tensor_refs"),
+    "select_best_of_outputs": (".postproc_pool", "select_best_of_outputs"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    mod = importlib.import_module(mod_name, __name__)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
 
 __all__ = [
     "CapabilityGate",
@@ -82,6 +104,7 @@ __all__ = [
     "PostProcessorHook",
     "PostProcessorHookChunk",
     "PostProcessorHookVerdict",
+    "PostprocStepVerdict",
     "PostprocWorker",
     "PromptTailPolicy",
     "ProtoCompletionOutput",
@@ -89,10 +112,19 @@ __all__ = [
     "ProtoGenerationStream",
     "RequestMapper",
     "ZmqEngineTransport",
+    "build_gen_disagg_params",
     "decode_frame",
+    "decode_rendezvous_ticket_b64",
+    "decode_signed_handoff_b64",
     "decode_tensor_ref",
     "emit",
+    "encode_rendezvous_ticket_b64",
+    "encode_signed_handoff_b64",
     "encode_tensor_ref",
+    "extract_final_metrics",
+    "extract_handoff_key",
+    "rebase_request_tensor_refs",
+    "select_best_of_outputs",
     "suppress",
     "terminate",
 ]

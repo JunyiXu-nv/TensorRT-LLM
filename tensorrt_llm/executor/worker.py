@@ -645,11 +645,11 @@ def worker_main(
             import torch._dynamo.config
             torch._dynamo.config.run_gc_after_compile = False
 
+    proto_bridge = None
     with worker:
         try:
             worker.block_subordinates()
 
-            proto_bridge = None
             if is_leader:
                 from .proto_bridge import Rank0ProtoBridge, is_proto_zmq_enabled
                 if is_proto_zmq_enabled():
@@ -657,9 +657,7 @@ def worker_main(
                     proto_bridge.start()
                     info_file = os.getenv("TRTLLM_PROTO_BRIDGE_INFO_FILE")
                     if info_file:
-                        import json
-                        with open(info_file, "w", encoding="utf-8") as fh:
-                            json.dump(proto_bridge.endpoint_spec(), fh)
+                        proto_bridge.write_info_file(info_file)
                 if postproc_worker_config.enabled:
                     worker.set_postproc_queues(result_queues)
                 elif frontend_result_queues is not None:

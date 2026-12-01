@@ -289,8 +289,8 @@ class MockProtoEngine:
 
             if req.streaming:
                 for step_idx, tok in enumerate(emit_toks):
-                    if self._step_delay_s:
-                        time.sleep(self._step_delay_s)
+                    if self._step_delay_s and self._stop.wait(self._step_delay_s):
+                        return
                     is_last = step_idx == len(emit_toks) - 1
                     fb = FrameBuilder(
                         frame_seq=self._next_frame_seq(ident),

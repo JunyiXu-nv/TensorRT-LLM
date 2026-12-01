@@ -2311,12 +2311,19 @@ def _deserialize_first_gen_logits(
 
 
 def to_disaggregated_params(
-        tllm_disagg_params: LlmDisaggregatedParams) -> DisaggregatedParams:
+        tllm_disagg_params: LlmDisaggregatedParams,
+        *,
+        signed_handoff_b64: Optional[str] = None,
+        rendezvous_ticket_b64: Optional[str] = None) -> DisaggregatedParams:
     if tllm_disagg_params is None:
         return None
     ctx_usage = tllm_disagg_params.ctx_usage
     if ctx_usage is not None and not isinstance(ctx_usage, UsageInfo):
         ctx_usage = UsageInfo.model_validate(ctx_usage)
+    resolved_signed = signed_handoff_b64 or getattr(tllm_disagg_params,
+                                                    "signed_handoff_b64", None)
+    resolved_ticket = rendezvous_ticket_b64 or getattr(
+        tllm_disagg_params, "rendezvous_ticket_b64", None)
     return DisaggregatedParams(
         request_type=tllm_disagg_params.request_type,
         first_gen_tokens=tllm_disagg_params.first_gen_tokens,
@@ -2336,7 +2343,22 @@ def to_disaggregated_params(
         remote_tail_start=tllm_disagg_params.remote_tail_start,
         multimodal_positions=tllm_disagg_params.multimodal_positions,
         multimodal_lengths=tllm_disagg_params.multimodal_lengths,
+        signed_handoff_b64=resolved_signed,
+        rendezvous_ticket_b64=resolved_ticket,
     )
+
+
+class _ProtoLlmDisaggregatedParams(LlmDisaggregatedParams):
+    """Subclass preserving opaque Proto handoff envelopes without changing base slots."""
+
+    def __init__(self,
+                 *args,
+                 signed_handoff_b64: Optional[str] = None,
+                 rendezvous_ticket_b64: Optional[str] = None,
+                 **kwargs):
+        super().__init__(*args, **kwargs)
+        self.signed_handoff_b64 = signed_handoff_b64
+        self.rendezvous_ticket_b64 = rendezvous_ticket_b64
 
 
 def to_llm_disaggregated_params(
@@ -2344,7 +2366,7 @@ def to_llm_disaggregated_params(
     if disaggregated_params is None:
         return None
     ctx_usage = disaggregated_params.ctx_usage
-    return LlmDisaggregatedParams(
+    common_kwargs = dict(
         request_type=disaggregated_params.request_type,
         first_gen_tokens=disaggregated_params.first_gen_tokens,
         first_gen_log_probs=_deserialize_first_gen_log_probs(
@@ -2365,6 +2387,14 @@ def to_llm_disaggregated_params(
         multimodal_lengths=disaggregated_params.multimodal_lengths,
         orig_elapsed_s=disaggregated_params.orig_elapsed_s,
     )
+    if (disaggregated_params.signed_handoff_b64 is not None
+            or disaggregated_params.rendezvous_ticket_b64 is not None):
+        return _ProtoLlmDisaggregatedParams(
+            signed_handoff_b64=disaggregated_params.signed_handoff_b64,
+            rendezvous_ticket_b64=disaggregated_params.rendezvous_ticket_b64,
+            **common_kwargs,
+        )
+    return LlmDisaggregatedParams(**common_kwargs)
 
 
 def to_llm_conversation_params(

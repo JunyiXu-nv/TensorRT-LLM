@@ -189,7 +189,12 @@ def test_capability_gate_enforces_domains_and_disagg_rules() -> None:
         gate.validate_request(ctx_req)
 
     # Unregistered logits processor name must be rejected
-    bad_proc = request_pb2.Request(handle=3, prompt_tokens=[1, 2], logits_processors=["unknown"])
+    bad_proc = request_pb2.Request(
+        handle=3,
+        prompt_tokens=[1, 2],
+        stop=request_pb2.StopParams(end_id=2),
+        logits_processors=["unknown"],
+    )
     with pytest.raises(EngineCapabilityError, match="unknown"):
         gate.validate_request(bad_proc)
 

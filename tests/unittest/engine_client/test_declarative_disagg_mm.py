@@ -120,6 +120,7 @@ def test_disagg_dg04_handoff_two_leg_roundtrip_and_http_release() -> None:
                 server_role=None,
                 metadata_server_cfg=None,
                 input_processor_workers=1,
+                internal_disagg_auth_key="test-disagg-secret",
             )
             await facade.start()
             try:
@@ -160,13 +161,21 @@ def test_disagg_dg04_handoff_two_leg_roundtrip_and_http_release() -> None:
                 assert engine.received_requests[-1].phase == common_pb2.PHASE_GENERATION_ONLY
                 assert engine.received_requests[-1].disagg.handoff.mac == gen_pb.handoff.mac
 
-                # HTTP internal release endpoint calls ControlService.ReleaseHandoffs
+                # HTTP internal release endpoint enforces auth and calls ControlService.ReleaseHandoffs
                 transport = httpx.ASGITransport(app=server.app)
                 async with httpx.AsyncClient(
                     transport=transport, base_url="http://testserver"
                 ) as client:
+                    unauth = await client.post(
+                        "/_internal/release_handoffs",
+                        json={
+                            "items": [{"ctx_instance_id": "mock-ctx-0", "disagg_request_id": 9001}]
+                        },
+                    )
+                    assert unauth.status_code == 401
                     resp = await client.post(
                         "/_internal/release_handoffs",
+                        headers={"X-Internal-Auth": "test-disagg-secret"},
                         json={
                             "items": [{"ctx_instance_id": "mock-ctx-0", "disagg_request_id": 9001}]
                         },
