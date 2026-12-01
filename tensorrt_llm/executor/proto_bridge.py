@@ -260,8 +260,8 @@ def build_capabilities_for_worker(
     caps.model.engine_name = "trtllm-pyexecutor"
     vocab_size = _resolve_worker_vocab_size(worker)
     if vocab_size:
+        # Model config vocab_size may be padded for tensor cores; keep separate from tokenizer vocab_size.
         caps.model.vocab_size = vocab_size
-        caps.tokenizer.vocab_size = vocab_size
     if llm_args is not None:
         caps.model.name = str(getattr(llm_args, "model", "") or "")
         caps.model.max_seq_len = int(getattr(llm_args, "max_seq_len", 0) or 0)
