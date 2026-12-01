@@ -163,11 +163,23 @@ class CapabilityGate:
         model_dir: Optional[str] = None,
     ) -> None:
         """Verify local tokenizer against engine ``TokenizerFingerprint`` (CAP-02)."""
+        inner = getattr(tokenizer, "tokenizer", None)
+
+        def _safe_attr(name: str) -> Any:
+            for obj in (inner, tokenizer):
+                if obj is None:
+                    continue
+                try:
+                    val = getattr(obj, name, None)
+                except NotImplementedError:
+                    continue
+                if val is not None:
+                    return val
+            return None
+
         fp = self._caps.tokenizer
         if fp.vocab_size:
-            local_vocab = getattr(tokenizer, "vocab_size", None)
-            if local_vocab is None and hasattr(tokenizer, "tokenizer"):
-                local_vocab = getattr(tokenizer.tokenizer, "vocab_size", None)
+            local_vocab = _safe_attr("vocab_size")
             if local_vocab is not None and int(local_vocab) != int(fp.vocab_size):
                 raise EngineCapabilityError(
                     f"Tokenizer vocab_size mismatch: frontend={local_vocab}, engine={fp.vocab_size}",
@@ -175,9 +187,7 @@ class CapabilityGate:
                     code=common_pb2.ERROR_CODE_PEER_INCOMPATIBLE,
                 )
         if fp.eos_token_ids:
-            local_eos = getattr(tokenizer, "eos_token_id", None)
-            if local_eos is None and hasattr(tokenizer, "tokenizer"):
-                local_eos = getattr(tokenizer.tokenizer, "eos_token_id", None)
+            local_eos = _safe_attr("eos_token_id")
             if local_eos is not None and int(local_eos) not in set(fp.eos_token_ids):
                 raise EngineCapabilityError(
                     f"Tokenizer eos_token_id mismatch: frontend={local_eos}, "
@@ -186,9 +196,7 @@ class CapabilityGate:
                     code=common_pb2.ERROR_CODE_PEER_INCOMPATIBLE,
                 )
         if fp.HasField("bos_token_id"):
-            local_bos = getattr(tokenizer, "bos_token_id", None)
-            if local_bos is None and hasattr(tokenizer, "tokenizer"):
-                local_bos = getattr(tokenizer.tokenizer, "bos_token_id", None)
+            local_bos = _safe_attr("bos_token_id")
             if local_bos is not None and int(local_bos) != int(fp.bos_token_id):
                 raise EngineCapabilityError(
                     f"Tokenizer bos_token_id mismatch: frontend={local_bos}, engine={fp.bos_token_id}",
@@ -196,11 +204,7 @@ class CapabilityGate:
                     code=common_pb2.ERROR_CODE_PEER_INCOMPATIBLE,
                 )
         if fp.files_sha256:
-            resolved_dir = (
-                model_dir
-                or getattr(getattr(tokenizer, "tokenizer", None), "name_or_path", None)
-                or getattr(tokenizer, "name_or_path", None)
-            )
+            resolved_dir = model_dir or _safe_attr("name_or_path")
             if resolved_dir:
                 local_sha = compute_tokenizer_files_sha256(resolved_dir)
                 if local_sha and local_sha != bytes(fp.files_sha256):
